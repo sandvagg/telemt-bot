@@ -1,0 +1,32 @@
+services:
+  telemt-bot:
+    image: ${BOT_IMAGE:-ghcr.io/sandvagg/telemt-bot:latest}
+    container_name: telemt-bot
+    restart: unless-stopped
+
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN:?BOT_TOKEN is required}
+      - BOT_ADMIN_IDS=${BOT_ADMIN_IDS:?BOT_ADMIN_IDS is required}
+
+      - TELEMT_API_BASE=${TELEMT_API_BASE:-http://telemt:9091/v1}
+      - TELEMT_AUTH_HEADER=${TELEMT_AUTH_HEADER:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - BOT_PAGE_SIZE=${BOT_PAGE_SIZE:-8}
+      - DC_CACHE_TTL=${DC_CACHE_TTL:-60}
+      - EVENTS_PAGE_SIZE=${EVENTS_PAGE_SIZE:-10}
+      - HTTPS_PROXY=${HTTPS_PROXY:-}
+      - HTTP_PROXY=${HTTP_PROXY:-}
+
+    volumes:
+      - bot-logs:/app/logs
+
+    networks:
+      - telemt-net
+
+networks:
+  telemt-net:
+    name: ${BOT_NETWORK:-telemt-net}
+    external: ${BOT_NETWORK_EXTERNAL:-false}
+
+volumes:
+  bot-logs:
