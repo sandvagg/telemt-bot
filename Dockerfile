@@ -17,4 +17,4 @@ COPY telemt-bot.py .
 RUN mkdir -p /app/logs && chown -R botuser:botuser /app
 
 USER botuser
-CMD ["/bin/sh", "-c", "python3", "telemt-bot.py"]
+CMD ["/bin/sh", "-c", "python3 -u telemt-bot.py"]
