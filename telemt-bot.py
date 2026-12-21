@@ -10,6 +10,7 @@ import inspect
 from typing import Optional, Dict, Union
 from functools import wraps
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
 from dateutil import parser as dateparser
 from dateutil.tz import tzlocal
@@ -32,24 +33,28 @@ load_dotenv()
 # Config
 # ================
 TELEMT_API_BASE = os.getenv("TELEMT_API_BASE", "http://127.0.0.1:9091")
-AUTH_HEADER = os.getenv("TELEMT_AUTH_HEADER", "")
+AUTH_HEADER = os.getenv("TELEMT_API_AUTH_HEADER") or os.getenv("TELEMT_AUTH_HEADER", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS_RAW = os.getenv("BOT_ADMIN_IDS", "")
 DC_CACHE_TTL = int(os.getenv("DC_CACHE_TTL", "60"))
+TELEMT_WEB_HOST = os.getenv("TELEMT_WEB_HOST", "").strip().rstrip("/")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+BOT_PAGE_SIZE = max(1, int(os.getenv("BOT_PAGE_SIZE", "8")))
+EVENTS_PAGE_SIZE = max(1, int(os.getenv("EVENTS_PAGE_SIZE", "10")))
 
 FAR_FUTURE_RFC3339 = "2099-12-31T23:59:00Z"
 
 if not BOT_TOKEN:
-    raise ValueError("❌ Не указан BOT_TOKEN")
+    raise ValueError("❌ BOT_TOKEN is not set")
 
 ADMIN_IDS = {int(x.strip()) for x in ADMIN_IDS_RAW.split(",") if x.strip()}
 if not ADMIN_IDS:
-    raise ValueError("❌ Не указаны BOT_ADMIN_IDS")
+    raise ValueError("❌ BOT_ADMIN_IDS is not set")
 
 proxy_url = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     handlers=[logging.StreamHandler()]
 )
@@ -142,7 +147,7 @@ def is_admin(user_id: int) -> bool:
 
 def admin_only(func):
     """
-    DI-safe decorator for aiogram v3: фильтрует kwargs по сигнатуре.
+    DI-safe decorator for aiogram v3: filters kwargs by signature.
     """
     sig = inspect.signature(func)
 
@@ -151,9 +156,9 @@ def admin_only(func):
         user_id = event.from_user.id
         if not is_admin(user_id):
             if isinstance(event, types.CallbackQuery):
-                await event.answer("🔒 Доступ запрещён", show_alert=True)
+                await event.answer("🔒 Access denied", show_alert=True)
             else:
-                await event.answer("🔒 Доступ запрещён.")
+                await event.answer("🔒 Access denied.")
             return
         filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
         return await func(event, *args, **filtered)
@@ -165,6 +170,95 @@ def safe_get(data: dict, key: str, default: Union[int, str, None] = None) -> Uni
     if isinstance(default, int) and value is None:
         return 0
     return value
+
+def extract_user_secret(user_data: dict) -> Optional[str]:
+    links = user_data.get("links") or {}
+    for key in ("classic", "secure", "tls"):
+        for link in links.get(key) or []:
+            try:
+                secret = (parse_qs(urlparse(link).query).get("secret") or [""])[0]
+            except Exception:
+                continue
+            if key == "classic" and re.fullmatch(r"[0-9a-fA-F]{32}", secret):
+                return secret
+            if key == "secure" and secret.startswith("dd") and re.fullmatch(r"[0-9a-fA-F]{32}", secret[2:]):
+                return secret[2:]
+            if key == "tls" and secret.startswith("ee") and re.fullmatch(r"[0-9a-fA-F]{32}", secret[2:34]):
+                return secret[2:34]
+    return None
+
+def build_web_link(user_data: dict) -> Optional[str]:
+    if not TELEMT_WEB_HOST:
+        return None
+    raw_secret = extract_user_secret(user_data)
+    if not raw_secret:
+        return None
+    return f"tg://webproxy?server={TELEMT_WEB_HOST}&secret=dd{raw_secret}"
+
+def build_user_detail_view(user_data: dict, page: int = 0):
+    u = user_data or {}
+    username = u.get("username") or ""
+    links = u.get("links", {}) or {}
+    proxy_link = (links.get("tls") or [None])[0]
+    web_link = build_web_link(u)
+    enabled = bool(u.get("enabled", True))
+
+    text = f"👤 <b>{username}</b>\n\n"
+    text += f"🚦 Status: {'🟢 Enabled' if enabled else '🔴 Disabled'}\n"
+    text += f"🔗 Connections: {safe_get(u, 'current_connections', 0)}\n"
+
+    active_ips = int(safe_get(u, 'active_unique_ips', 0) or 0)
+    max_ips = int(safe_get(u, 'max_unique_ips', 0) or 0)
+    if max_ips > 0:
+        warning = " ⚠️" if active_ips / max_ips >= 0.8 else ""
+        text += f"🌐 Unique IPs: {active_ips}/{max_ips}{warning}\n"
+    else:
+        text += f"🌐 Unique IPs: {active_ips}/∞\n"
+
+    octets = int(safe_get(u, 'total_octets', 0) or 0)
+    quota = int(safe_get(u, 'data_quota_bytes', 0) or 0)
+    if quota > 0:
+        progress = format_progress_bar(octets, quota)
+        quota_status = " 🔴" if octets >= quota else ""
+        text += f"💾 Traffic: {format_traffic(octets)}/{format_traffic(quota)}\n"
+        text += f"    {progress}{quota_status}\n"
+    else:
+        text += f"💾 Traffic: {format_traffic(octets)}/∞\n"
+
+    exp = u.get("expiration_rfc3339")
+    if exp:
+        exp_str = format_datetime(exp)
+        try:
+            if dateparser.isoparse(exp) < datetime.now(tzlocal()):
+                exp_str += " ⛔"
+        except Exception:
+            pass
+        text += f"⏰ Expires: {exp_str}\n"
+
+    text += f"📡 Updated: {datetime.now().strftime('%H:%M')}\n"
+
+    kb = []
+    if proxy_link:
+        kb.append([InlineKeyboardButton(text="📋 Copy link", copy_text=CopyTextButton(text=proxy_link))])
+    if web_link:
+        kb.append([InlineKeyboardButton(text="🌐 Copy WEB link", copy_text=CopyTextButton(text=web_link))])
+
+    kb.append([InlineKeyboardButton(text="⚙️ Settings", callback_data=EditUserCB(action="settings", username=username).pack())])
+    toggle_action = "disable" if enabled else "enable"
+    toggle_text = "⏸ Disable" if enabled else "▶️ Enable"
+    kb.append([
+        InlineKeyboardButton(text=toggle_text, callback_data=UserCB(action=toggle_action, username=username, page=page).pack()),
+        InlineKeyboardButton(text="🔄 Rotate secret", callback_data=UserCB(action="rotate_confirm", username=username, page=page).pack()),
+    ])
+    kb.append([
+        InlineKeyboardButton(text="♻️ Reset quota", callback_data=UserCB(action="reset_quota_confirm", username=username, page=page).pack()),
+        InlineKeyboardButton(text="🗑️ Delete", callback_data=UserCB(action="delete_confirm", username=username, page=page).pack()),
+    ])
+    kb.append([
+        InlineKeyboardButton(text="🔄 Refresh", callback_data=UserCB(action="detail", username=username, page=page).pack()),
+    ])
+    kb.append([InlineKeyboardButton(text="↩️ Back to list", callback_data=UserCB(action="list", page=page).pack())])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
 
 async def safe_edit(
     message: types.Message,
@@ -192,11 +286,11 @@ async def safe_answer_error(
     if isinstance(error, dict):
         error = error.get("message", str(error))
 
-    text = f"❌ <b>Ошибка</b>\n\n<code>{error}</code>"
+    text = f"❌ <b>Error</b>\n\n<code>{error}</code>"
     kb = None
     if back_action:
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="↩️ Назад", callback_data=back_action.pack())]
+            [InlineKeyboardButton(text="↩️ Back", callback_data=back_action.pack())]
         ])
 
     if isinstance(target, types.CallbackQuery):
@@ -277,26 +371,26 @@ def format_datetime(rfc3339: str) -> str:
 # ================
 def kb_cancel_to_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="create:cancel")]
+        [InlineKeyboardButton(text="❌ Cancel", callback_data="create:cancel")]
     ])
 
 def kb_cancel_edit(username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="❌ Отмена", callback_data=EditUserCB(action="cancel", username=username).pack())]
+        [InlineKeyboardButton(text="❌ Cancel", callback_data=EditUserCB(action="cancel", username=username).pack())]
     ])
 
 def get_main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📊 Статус", callback_data=MainCB(action="status").pack()),
-         InlineKeyboardButton(text="👥 Пользователи", callback_data=UserCB(action="list", page=0).pack())],
-        [InlineKeyboardButton(text="➕ Создать", callback_data=MainCB(action="create").pack()),
-         InlineKeyboardButton(text="🌍 Датацентры", callback_data=DcCB(action="list").pack())],
-        [InlineKeyboardButton(text="📋 События", callback_data=EventsCB(action="list", filter_type="all", page=0).pack()),
-         InlineKeyboardButton(text="❓ Справка", callback_data=MainCB(action="help").pack())]
+        [InlineKeyboardButton(text="📊 Status", callback_data=MainCB(action="status").pack()),
+         InlineKeyboardButton(text="👥 Users", callback_data=UserCB(action="list", page=0).pack())],
+        [InlineKeyboardButton(text="➕ Create", callback_data=MainCB(action="create").pack()),
+         InlineKeyboardButton(text="🌍 Data centers", callback_data=DcCB(action="list").pack())],
+        [InlineKeyboardButton(text="📋 Events", callback_data=EventsCB(action="list", filter_type="all", page=0).pack()),
+         InlineKeyboardButton(text="❓ Help", callback_data=MainCB(action="help").pack())]
     ])
 
 def get_user_list_keyboard(users: list, page: int, total: int) -> InlineKeyboardMarkup:
-    page_size = 8
+    page_size = BOT_PAGE_SIZE
     max_page = max(0, (total - 1) // page_size)
     page = max(0, min(page, max_page))
 
@@ -317,13 +411,13 @@ def get_user_list_keyboard(users: list, page: int, total: int) -> InlineKeyboard
 
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=UserCB(action="list", page=page-1).pack()))
+        nav.append(InlineKeyboardButton(text="◀️ Back", callback_data=UserCB(action="list", page=page-1).pack()))
     if end < total:
-        nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=UserCB(action="list", page=page+1).pack()))
+        nav.append(InlineKeyboardButton(text="Next ▶️", callback_data=UserCB(action="list", page=page+1).pack()))
     if nav:
         kb.append(nav)
 
-    kb.append([InlineKeyboardButton(text="↩️ В главное меню", callback_data=MainCB(action="menu").pack())])
+    kb.append([InlineKeyboardButton(text="↩️ Main menu", callback_data=MainCB(action="menu").pack())])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
 def get_user_settings_keyboard(username: str, user_data: dict) -> InlineKeyboardMarkup:
@@ -331,37 +425,37 @@ def get_user_settings_keyboard(username: str, user_data: dict) -> InlineKeyboard
 
     quota = int(safe_get(user_data, "data_quota_bytes", 0) or 0)
     octets = int(safe_get(user_data, "total_octets", 0) or 0)
-    quota_text = f"💾 Квота: {format_traffic(octets)}/{format_traffic(quota) if quota > 0 else '∞'}"
+    quota_text = f"💾 Quota: {format_traffic(octets)}/{format_traffic(quota) if quota > 0 else '∞'}"
     kb.append([InlineKeyboardButton(text=quota_text, callback_data=EditUserCB(action="edit", username=username, field="quota").pack())])
 
     max_ips = int(safe_get(user_data, "max_unique_ips", 0) or 0)
     active_ips = int(safe_get(user_data, "active_unique_ips", 0) or 0)
-    ip_text = f"🌐 Лимит IP: {active_ips}/{max_ips if max_ips > 0 else '∞'}"
+    ip_text = f"🌐 IP limit: {active_ips}/{max_ips if max_ips > 0 else '∞'}"
     kb.append([InlineKeyboardButton(text=ip_text, callback_data=EditUserCB(action="edit", username=username, field="ips").pack())])
 
     exp = user_data.get("expiration_rfc3339")
-    exp_text = f"⏰ Истекает: {format_datetime(exp)}" if exp else "⏰ Срок: ∞"
+    exp_text = f"⏰ Expires: {format_datetime(exp)}" if exp else "⏰ Expiry: ∞"
     kb.append([InlineKeyboardButton(text=exp_text, callback_data=EditUserCB(action="edit", username=username, field="expiry").pack())])
 
-    kb.append([InlineKeyboardButton(text="↩️ Назад", callback_data=UserCB(action="detail", username=username).pack())])
+    kb.append([InlineKeyboardButton(text="↩️ Back", callback_data=UserCB(action="detail", username=username).pack())])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
-def get_confirm_keyboard(action: str, username: str, confirm_text: str = "✅ Подтвердить") -> InlineKeyboardMarkup:
+def get_confirm_keyboard(action: str, username: str, confirm_text: str = "✅ Confirm") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=confirm_text, callback_data=UserCB(action=action, username=username).pack()),
-         InlineKeyboardButton(text="❌ Отмена", callback_data=UserCB(action="detail", username=username).pack())]
+         InlineKeyboardButton(text="❌ Cancel", callback_data=UserCB(action="detail", username=username).pack())]
     ])
 
 def get_dc_status_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Обновить", callback_data=DcCB(action="list").pack())],
-        [InlineKeyboardButton(text="↩️ Назад", callback_data=MainCB(action="menu").pack())]
+        [InlineKeyboardButton(text="🔄 Refresh", callback_data=DcCB(action="list").pack())],
+        [InlineKeyboardButton(text="↩️ Back", callback_data=MainCB(action="menu").pack())]
     ])
 
 def get_events_keyboard(filter_type: str, page: int, total_pages: int) -> InlineKeyboardMarkup:
     kb = []
 
-    filters = [("Все", "all"), ("❌ Ошибки", "errors"), ("✅ Подключения", "connections"), ("🔄 Ротации", "rotations")]
+    filters = [("All", "all"), ("❌ Errors", "errors"), ("✅ Connections", "connections"), ("🔄 Rotations", "rotations")]
     row = []
     for label, ftype in filters:
         text = f"[{label}]" if ftype == filter_type else label
@@ -378,8 +472,8 @@ def get_events_keyboard(filter_type: str, page: int, total_pages: int) -> Inline
         kb.append(nav)
 
     kb.append([
-        InlineKeyboardButton(text="🔄 Обновить", callback_data=EventsCB(action="list", filter_type=filter_type, page=page).pack()),
-        InlineKeyboardButton(text="↩️ Назад", callback_data=MainCB(action="menu").pack())
+        InlineKeyboardButton(text="🔄 Refresh", callback_data=EventsCB(action="list", filter_type=filter_type, page=page).pack()),
+        InlineKeyboardButton(text="↩️ Back", callback_data=MainCB(action="menu").pack())
     ])
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -400,23 +494,23 @@ class EditUser(StatesGroup):
 @dp.callback_query(F.data == "create:cancel", StateFilter("*"))
 @admin_only
 async def cb_cancel_create(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer("Отменено")
+    await callback.answer("Cancelled")
     await state.clear()
-    await safe_edit(callback.message, "⚙️ <b>Главное меню</b>\nВыберите действие:", reply_markup=get_main_menu())
+    await safe_edit(callback.message, "⚙️ <b>Main menu</b>\nChoose an action:", reply_markup=get_main_menu())
 
 @dp.callback_query(EditUserCB.filter(F.action == "cancel"), StateFilter("*"))
 @admin_only
 async def cb_cancel_edit(callback: types.CallbackQuery, callback_data: EditUserCB, state: FSMContext):
-    await callback.answer("Отменено")
+    await callback.answer("Cancelled")
     await state.clear()
-    # вернёмся в настройки
+    # return to settings
     resp = await telemt_request("GET", f"/users/{callback_data.username}")
     if not resp.get("ok"):
         return await safe_answer_error(callback, resp.get("error"), MainCB(action="menu"))
     u = resp.get("data") or {}
     await safe_edit(
         callback.message,
-        f"⚙️ <b>Настройки: {u.get('username', callback_data.username)}</b>\n\nНажмите на параметр:",
+        f"⚙️ <b>Settings: {u.get('username', callback_data.username)}</b>\n\nTap a parameter:",
         reply_markup=get_user_settings_keyboard(callback_data.username, u)
     )
 
@@ -426,42 +520,42 @@ async def cb_cancel_edit(callback: types.CallbackQuery, callback_data: EditUserC
 @dp.message(Command("start"))
 @admin_only
 async def cmd_start(message: types.Message):
-    await message.answer("⚙️ <b>Telemt Manager</b>\nВыберите действие:", parse_mode="HTML", reply_markup=get_main_menu())
+    await message.answer("⚙️ <b>Telemt Manager</b>\nChoose an action:", parse_mode="HTML", reply_markup=get_main_menu())
 
 @dp.callback_query(MainCB.filter(F.action == "menu"))
 @admin_only
 async def nav_menu(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.clear()
-    await safe_edit(callback.message, "⚙️ <b>Главное меню</b>\nВыберите действие:", reply_markup=get_main_menu())
+    await safe_edit(callback.message, "⚙️ <b>Main menu</b>\nChoose an action:", reply_markup=get_main_menu())
 
 @dp.callback_query(MainCB.filter(F.action == "help"))
 @admin_only
 async def cb_help(callback: types.CallbackQuery):
     await callback.answer()
     text = (
-        "📘 <b>Справка по командам</b>\n\n"
-        "• /start — главное меню\n"
-        "• Статус — состояние сервера\n"
-        "• Пользователи — управление пользователями\n"
-        "• Создать — добавить пользователя\n"
-        "• Датацентры — статус MTProto DC\n"
-        "• События — просмотр логов\n\n"
+        "📘 <b>Command help</b>\n\n"
+        "• /start — main menu\n"
+        "• Status — server state\n"
+        "• Users — user management\n"
+        "• Create — add a user\n"
+        "• Data centers — MTProto DC status\n"
+        "• Events — view logs\n\n"
     )
     await safe_edit(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="↩️ Меню", callback_data=MainCB(action="menu").pack())]
+        [InlineKeyboardButton(text="↩️ Menu", callback_data=MainCB(action="menu").pack())]
     ]))
 
 @dp.message(Command("cancel"))
 @admin_only
 async def cmd_cancel(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("❌ Отменено.", reply_markup=get_main_menu())
+    await message.answer("❌ Cancelled.", reply_markup=get_main_menu())
 
 @dp.callback_query(MainCB.filter(F.action == "status"))
 @admin_only
 async def cb_status(callback: types.CallbackQuery):
-    await callback.answer("⏳ Загружаю...")
+    await callback.answer("⏳ Loading...")
     health = await telemt_request("GET", "/health")
     stats = await telemt_request("GET", "/stats/summary")
 
@@ -469,15 +563,15 @@ async def cb_status(callback: types.CallbackQuery):
         d = stats.get("data") or {}
         uptime = float(safe_get(d, "uptime_seconds", 0) or 0) / 3600.0
         text = (
-            f"📊 <b>Статус сервера</b>\n\n"
-            f"🟢 Статус: {((health.get('data') or {}).get('status', 'unknown'))}\n"
-            f"⏱ Аптайм: {uptime:.1f} ч\n"
-            f"🔗 Подключений: {safe_get(d, 'connections_total', 0)}\n"
-            f"👥 Пользователей: {safe_get(d, 'configured_users', 0)}"
+            f"📊 <b>Server status</b>\n\n"
+            f"🟢 Status: {((health.get('data') or {}).get('status', 'unknown'))}\n"
+            f"⏱ Uptime: {uptime:.1f} h\n"
+            f"🔗 Connections: {safe_get(d, 'connections_total', 0)}\n"
+            f"👥 Users: {safe_get(d, 'configured_users', 0)}"
         )
         await safe_edit(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Обновить", callback_data=MainCB(action="status").pack()),
-             InlineKeyboardButton(text="↩️ Меню", callback_data=MainCB(action="menu").pack())]
+            [InlineKeyboardButton(text="🔄 Refresh", callback_data=MainCB(action="status").pack()),
+             InlineKeyboardButton(text="↩️ Menu", callback_data=MainCB(action="menu").pack())]
         ]))
     else:
         error = health.get('error', stats.get('error', {}))
@@ -496,10 +590,10 @@ async def cb_users_list(callback: types.CallbackQuery, callback_data: UserCB):
 
     users = resp.get("data") or []
     total = len(users)
-    text = "📭 Пользователей пока нет." if total == 0 else f"👥 <b>Пользователи</b> ({total})\nСтраница {callback_data.page + 1}"
+    text = "📭 No users yet." if total == 0 else f"👥 <b>Users</b> ({total})\nPage {callback_data.page + 1}"
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Создать", callback_data=MainCB(action="create").pack())],
-        [InlineKeyboardButton(text="↩️ Меню", callback_data=MainCB(action="menu").pack())]
+        [InlineKeyboardButton(text="➕ Create", callback_data=MainCB(action="create").pack())],
+        [InlineKeyboardButton(text="↩️ Menu", callback_data=MainCB(action="menu").pack())]
     ]) if total == 0 else get_user_list_keyboard(users, callback_data.page, total)
 
     await safe_edit(callback.message, text, reply_markup=kb)
@@ -510,78 +604,113 @@ async def cb_user_detail(callback: types.CallbackQuery, callback_data: UserCB):
     await callback.answer("⏳ ...")
     resp = await telemt_request("GET", f"/users/{callback_data.username}")
     if not resp.get("ok"):
-        return await safe_answer_error(callback, "Пользователь не найден", UserCB(action="list", page=callback_data.page))
+        return await safe_answer_error(callback, "User not found", UserCB(action="list", page=callback_data.page))
 
-    u = resp.get("data") or {}
-    links = u.get("links", {}) or {}
-    proxy_link = (links.get("tls") or [None])[0]
+    text, kb = build_user_detail_view(resp.get("data") or {}, callback_data.page)
+    await safe_edit(callback.message, text, reply_markup=kb)
 
-    text = f"👤 <b>{u.get('username', callback_data.username)}</b>\n\n"
-    text += f"🔗 Подключений: {safe_get(u, 'current_connections', 0)}\n"
+@dp.callback_query(UserCB.filter(F.action.in_(["enable", "disable"])))
+@admin_only
+async def cb_toggle_user(callback: types.CallbackQuery, callback_data: UserCB):
+    action = "enable" if callback_data.action == "enable" else "disable"
+    await callback.answer("⏳ ...")
+    resp = await telemt_request("POST", f"/users/{callback_data.username}/{action}")
+    if not resp.get("ok"):
+        return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
 
-    active_ips = int(safe_get(u, 'active_unique_ips', 0) or 0)
-    max_ips = int(safe_get(u, 'max_unique_ips', 0) or 0)
-    if max_ips > 0:
-        warning = " ⚠️" if active_ips / max_ips >= 0.8 else ""
-        text += f"🌐 Уникальных IP: {active_ips}/{max_ips}{warning}\n"
-    else:
-        text += f"🌐 Уникальных IP: {active_ips}/∞\n"
+    detail = await telemt_request("GET", f"/users/{callback_data.username}")
+    if not detail.get("ok"):
+        return await safe_answer_error(callback, detail.get("error"), UserCB(action="list", page=callback_data.page))
+    text, kb = build_user_detail_view(detail.get("data") or {}, callback_data.page)
+    await callback.answer(f"User {action}d")
+    await safe_edit(callback.message, text, reply_markup=kb)
 
-    octets = int(safe_get(u, 'total_octets', 0) or 0)
-    quota = int(safe_get(u, 'data_quota_bytes', 0) or 0)
-    if quota > 0:
-        progress = format_progress_bar(octets, quota)
-        status = " 🔴" if octets >= quota else ""
-        text += f"💾 Трафик: {format_traffic(octets)}/{format_traffic(quota)}\n"
-        text += f"    {progress}{status}\n"
-    else:
-        text += f"💾 Трафик: {format_traffic(octets)}/∞\n"
-
-    exp = u.get("expiration_rfc3339")
-    if exp:
-        exp_str = format_datetime(exp)
-        try:
-            if dateparser.isoparse(exp) < datetime.now(tzlocal()):
-                exp_str += " ⛔"
-        except Exception:
-            pass
-        text += f"⏰ Истекает: {exp_str}\n"
-
-    text += f"📡 Обновлено: {datetime.now().strftime('%H:%M')}\n"
-
-    kb = []
-    if proxy_link:
-        kb.append([InlineKeyboardButton(text="📋 Скопировать ссылку", copy_text=CopyTextButton(text=proxy_link))])
-
-    kb.append([InlineKeyboardButton(text="⚙️ Настройки", callback_data=EditUserCB(action="settings", username=u.get("username", callback_data.username)).pack())])
-    kb.append([
-        InlineKeyboardButton(text="🔄 Обновить", callback_data=UserCB(action="detail", username=u.get("username", callback_data.username), page=callback_data.page).pack()),
-        InlineKeyboardButton(text="🗑️ Удалить", callback_data=UserCB(action="delete_confirm", username=u["username"], page=callback_data.page).pack()
-)
+@dp.callback_query(UserCB.filter(F.action == "rotate_confirm"))
+@admin_only
+async def cb_rotate_confirm(callback: types.CallbackQuery, callback_data: UserCB):
+    await callback.answer("⚠️ Confirm secret rotation")
+    text = (
+        "⚠️ <b>Rotate secret</b>\n\n"
+        f"Generate a new secret for <code>{callback_data.username}</code>?\n"
+        "Existing links will stop working."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🔄 Rotate", callback_data=UserCB(action="rotate_exec", username=callback_data.username, page=callback_data.page).pack()),
+            InlineKeyboardButton(text="❌ Cancel", callback_data=UserCB(action="detail", username=callback_data.username, page=callback_data.page).pack()),
+        ]
     ])
-    kb.append([InlineKeyboardButton(text="↩️ К списку", callback_data=UserCB(action="list", page=callback_data.page).pack())])
+    await safe_edit(callback.message, text, reply_markup=kb)
 
-    await safe_edit(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
+@dp.callback_query(UserCB.filter(F.action == "rotate_exec"))
+@admin_only
+async def cb_rotate_exec(callback: types.CallbackQuery, callback_data: UserCB):
+    await callback.answer("⏳ Rotating...")
+    resp = await telemt_request("POST", f"/users/{callback_data.username}/rotate-secret")
+    if not resp.get("ok"):
+        return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
+
+    data = resp.get("data") or {}
+    new_secret = data.get("secret", "")
+    user = data.get("user") or {}
+    if not user:
+        detail = await telemt_request("GET", f"/users/{callback_data.username}")
+        user = detail.get("data") or {}
+    text, kb = build_user_detail_view(user, callback_data.page)
+    if new_secret:
+        text = f"✅ Secret rotated for <code>{callback_data.username}</code>\n🔑 Secret: <code>{new_secret}</code>\n\n" + text
+    await safe_edit(callback.message, text, reply_markup=kb)
+
+@dp.callback_query(UserCB.filter(F.action == "reset_quota_confirm"))
+@admin_only
+async def cb_reset_quota_confirm(callback: types.CallbackQuery, callback_data: UserCB):
+    await callback.answer("⚠️ Confirm quota reset")
+    text = (
+        "⚠️ <b>Reset quota</b>\n\n"
+        f"Reset traffic usage for <code>{callback_data.username}</code>?"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="♻️ Reset", callback_data=UserCB(action="reset_quota_exec", username=callback_data.username, page=callback_data.page).pack()),
+            InlineKeyboardButton(text="❌ Cancel", callback_data=UserCB(action="detail", username=callback_data.username, page=callback_data.page).pack()),
+        ]
+    ])
+    await safe_edit(callback.message, text, reply_markup=kb)
+
+@dp.callback_query(UserCB.filter(F.action == "reset_quota_exec"))
+@admin_only
+async def cb_reset_quota_exec(callback: types.CallbackQuery, callback_data: UserCB):
+    await callback.answer("⏳ Resetting...")
+    resp = await telemt_request("POST", f"/users/{callback_data.username}/reset-quota")
+    if not resp.get("ok"):
+        return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
+
+    detail = await telemt_request("GET", f"/users/{callback_data.username}")
+    if not detail.get("ok"):
+        return await safe_answer_error(callback, detail.get("error"), UserCB(action="list", page=callback_data.page))
+    text, kb = build_user_detail_view(detail.get("data") or {}, callback_data.page)
+    text = f"✅ Quota reset for <code>{callback_data.username}</code>\n\n" + text
+    await safe_edit(callback.message, text, reply_markup=kb)
 
 @dp.callback_query(UserCB.filter(F.action == "delete_confirm"))
 @admin_only
 async def cb_delete_confirm(callback: types.CallbackQuery, callback_data: UserCB):
-    await callback.answer("⚠️ Подтвердите удаление")
+    await callback.answer("⚠️ Confirm deletion")
 
     text = (
-        "⚠️ <b>Удаление пользователя</b>\n\n"
-        f"Удалить <code>{callback_data.username}</code>?\n"
-        "Все данные будут потеряны."
+        "⚠️ <b>Delete user</b>\n\n"
+        f"Delete <code>{callback_data.username}</code>?\n"
+        "All data will be lost."
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
-                text="🗑️ Удалить",
+                text="🗑️ Delete",
                 callback_data=UserCB(action="delete_exec", username=callback_data.username, page=callback_data.page).pack()
             ),
             InlineKeyboardButton(
-                text="❌ Отмена",
+                text="❌ Cancel",
                 callback_data=UserCB(action="detail", username=callback_data.username, page=callback_data.page).pack()
             ),
         ]
@@ -591,24 +720,24 @@ async def cb_delete_confirm(callback: types.CallbackQuery, callback_data: UserCB
 @dp.callback_query(UserCB.filter(F.action == "delete_exec"))
 @admin_only
 async def cb_delete_exec(callback: types.CallbackQuery, callback_data: UserCB):
-    await callback.answer("⏳ Удаление...")
+    await callback.answer("⏳ Deleting...")
 
     resp = await telemt_request("DELETE", f"/users/{callback_data.username}")
     if resp.get("ok"):
         await safe_edit(
             callback.message,
-            f"✅ Пользователь <code>{callback_data.username}</code> удалён",
+            f"✅ User <code>{callback_data.username}</code> deleted",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="↩️ Меню", callback_data=MainCB(action="menu").pack())]
+                [InlineKeyboardButton(text="↩️ Menu", callback_data=MainCB(action="menu").pack())]
             ])
         )
     else:
         err = (resp.get("error") or {}).get("message", "Unknown error")
         await safe_edit(
             callback.message,
-            f"❌ Ошибка:\n<code>{err}</code>",
+            f"❌ Error:\n<code>{err}</code>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="↩️ Назад", callback_data=UserCB(action="detail", username=callback_data.username, page=callback_data.page).pack())]
+                [InlineKeyboardButton(text="↩️ Back", callback_data=UserCB(action="detail", username=callback_data.username, page=callback_data.page).pack())]
             ])
         )
 # ================
@@ -622,12 +751,12 @@ async def cb_user_settings(callback: types.CallbackQuery, callback_data: EditUse
 
     resp = await telemt_request("GET", f"/users/{callback_data.username}")
     if not resp.get("ok"):
-        return await callback.answer("❌ Пользователь не найден", show_alert=True)
+        return await callback.answer("❌ User not found", show_alert=True)
 
     u = resp.get("data") or {}
     await safe_edit(
         callback.message,
-        f"⚙️ <b>Настройки: {u.get('username', callback_data.username)}</b>\n\nНажмите на параметр:",
+        f"⚙️ <b>Settings: {u.get('username', callback_data.username)}</b>\n\nTap a parameter:",
         reply_markup=get_user_settings_keyboard(callback_data.username, u)
     )
 
@@ -637,9 +766,9 @@ async def cb_edit_field(callback: types.CallbackQuery, callback_data: EditUserCB
     await callback.answer()
 
     examples = {
-        "quota": "Введите квоту: <code>10GB</code>, <code>500MB</code>, <code>1.5TB</code>, <code>0</code>, <code>∞</code>",
-        "ips": "Введите лимит IP: <code>0..100</code> (0/∞ = безлим)",
-        "expiry": "Введите срок: <code>2024-12-31 23:59</code>, <code>+7d</code>, <code>+1m</code>, <code>∞</code>"
+        "quota": "Enter quota: <code>10GB</code>, <code>500MB</code>, <code>1.5TB</code>, <code>0</code>, <code>∞</code>",
+        "ips": "Enter IP limit: <code>0..100</code> (0/∞ = unlimited)",
+        "expiry": "Enter expiry: <code>2024-12-31 23:59</code>, <code>+7d</code>, <code>+1m</code>, <code>∞</code>"
     }
 
     await state.clear()
@@ -648,7 +777,7 @@ async def cb_edit_field(callback: types.CallbackQuery, callback_data: EditUserCB
 
     await safe_edit(
         callback.message,
-        f"✏️ <b>Редактирование</b>\n\n{examples.get(callback_data.field, 'Введите значение:')}",
+        f"✏️ <b>Edit</b>\n\n{examples.get(callback_data.field, 'Enter a value:')}",
         reply_markup=kb_cancel_edit(callback_data.username)
     )
 
@@ -667,32 +796,32 @@ async def process_edit_value(message: types.Message, state: FSMContext):
         api_field = "data_quota_bytes"
         api_value = parse_quota_input(value_text)
         if api_value is None:
-            error = "❌ Некорректный формат квоты"
+            error = "❌ Invalid quota format"
     elif field == "ips":
         api_field = "max_unique_ips"
         try:
             api_value = 0 if value_text in ["0", "∞"] else int(value_text)
             if not 0 <= api_value <= 100:
-                error = "❌ Значение должно быть от 0 до 100"
+                error = "❌ Value must be between 0 and 100"
         except Exception:
-            error = "❌ Введите число"
+            error = "❌ Enter a number"
     elif field == "expiry":
         api_field = "expiration_rfc3339"
         api_value = parse_date_input(value_text)
         if api_value is None:
-            error = "❌ Некорректная дата"
+            error = "❌ Invalid date"
     else:
-        error = "❌ Неизвестное поле"
+        error = "❌ Unknown field"
 
     if error:
         await message.answer(error, parse_mode="HTML", reply_markup=kb_cancel_edit(username))
         return
 
-    # превью
+    # preview
     resp = await telemt_request("GET", f"/users/{username}")
     if not resp.get("ok"):
         await state.clear()
-        return await message.answer("❌ Пользователь не найден", reply_markup=get_main_menu())
+        return await message.answer("❌ User not found", reply_markup=get_main_menu())
 
     old_value = (resp.get("data") or {}).get(api_field)
 
@@ -709,27 +838,27 @@ async def process_edit_value(message: types.Message, state: FSMContext):
     await state.update_data(api_field=api_field, api_value=api_value)
 
     await message.answer(
-        f"📝 <b>Подтверждение</b>\n\n"
-        f"Пользователь: <code>{username}</code>\n\n"
-        f"Было: <b>{old_str}</b>\n"
-        f"Станет: <b>{new_str}</b>",
+        f"📝 <b>Confirm</b>\n\n"
+        f"User: <code>{username}</code>\n\n"
+        f"Old: <b>{old_str}</b>\n"
+        f"New: <b>{new_str}</b>",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Применить", callback_data=EditUserCB(action="apply", username=username).pack()),
-             InlineKeyboardButton(text="❌ Отмена", callback_data=EditUserCB(action="settings", username=username).pack())]
+            [InlineKeyboardButton(text="✅ Apply", callback_data=EditUserCB(action="apply", username=username).pack()),
+             InlineKeyboardButton(text="❌ Cancel", callback_data=EditUserCB(action="settings", username=username).pack())]
         ])
     )
 
 @dp.callback_query(EditUserCB.filter(F.action == "apply"))
 @admin_only
 async def cb_apply_edit(callback: types.CallbackQuery, callback_data: EditUserCB, state: FSMContext):
-    await callback.answer("⏳ Применяю...")
+    await callback.answer("⏳ Applying...")
 
     data = await state.get_data()
     api_field, api_value = data.get("api_field"), data.get("api_value")
     if not api_field:
         await state.clear()
-        return await callback.answer("❌ Нет данных", show_alert=True)
+        return await callback.answer("❌ No data", show_alert=True)
 
     resp = await telemt_request("PATCH", f"/users/{callback_data.username}", {api_field: api_value})
     await state.clear()
@@ -738,7 +867,7 @@ async def cb_apply_edit(callback: types.CallbackQuery, callback_data: EditUserCB
         u = resp.get("data") or {}
         await safe_edit(
             callback.message,
-            f"✅ Изменения применены\n\n⚙️ <b>Настройки: {callback_data.username}</b>\n\nНажмите на параметр:",
+            f"✅ Changes applied\n\n⚙️ <b>Settings: {callback_data.username}</b>\n\nTap a parameter:",
             reply_markup=get_user_settings_keyboard(callback_data.username, u) if u else None
         )
     else:
@@ -754,7 +883,7 @@ async def start_create_callback(callback: types.CallbackQuery, state: FSMContext
     await state.clear()
     await safe_edit(
         callback.message,
-        "📝 <b>Создание пользователя</b>\n\nВведите имя (латиница, цифры, _.-):",
+        "📝 <b>Create user</b>\n\nEnter a name (letters, digits, _.-):",
         reply_markup=kb_cancel_to_menu()
     )
     await state.set_state(CreateUser.name)
@@ -764,7 +893,7 @@ async def start_create_callback(callback: types.CallbackQuery, state: FSMContext
 async def start_create_command(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "📝 <b>Создание пользователя</b>\n\nВведите имя (латиница, цифры, _.-):",
+        "📝 <b>Create user</b>\n\nEnter a name (letters, digits, _.-):",
         parse_mode="HTML",
         reply_markup=kb_cancel_to_menu()
     )
@@ -775,16 +904,16 @@ async def start_create_command(message: types.Message, state: FSMContext):
 async def create_name(message: types.Message, state: FSMContext):
     name = (message.text or "").strip()
     if not re.match(r"^[a-zA-Z0-9_.-]{1,64}$", name):
-        await message.answer("❌ Имя должно содержать 1-64 символа (a-z, 0-9, _.-)", reply_markup=kb_cancel_to_menu())
+        await message.answer("❌ Name must be 1-64 characters (a-z, 0-9, _.-)", reply_markup=kb_cancel_to_menu())
         return
 
     await state.update_data(username=name)
     await message.answer(
-        "🔑 Выберите способ генерации секрета:",
+        "🔑 Choose how to generate the secret:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔑 Автоматически", callback_data="secret:auto")],
-            [InlineKeyboardButton(text="✏️ Ввести свой (32 hex)", callback_data="secret:manual")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data="create:cancel")],
+            [InlineKeyboardButton(text="🔑 Generate automatically", callback_data="secret:auto")],
+            [InlineKeyboardButton(text="✏️ Enter custom (32 hex)", callback_data="secret:manual")],
+            [InlineKeyboardButton(text="❌ Cancel", callback_data="create:cancel")],
         ])
     )
     await state.set_state(CreateUser.secret_type)
@@ -797,14 +926,14 @@ async def create_auto_secret(callback: types.CallbackQuery, state: FSMContext):
     username = data.get("username")
     if not username:
         await state.clear()
-        return await safe_edit(callback.message, "Сессия создания устарела.", reply_markup=get_main_menu())
+        return await safe_edit(callback.message, "Creation session expired.", reply_markup=get_main_menu())
     await perform_create(callback.message, username, secrets.token_hex(16), state)
 
 @dp.callback_query(F.data == "secret:manual")
 @admin_only
 async def create_manual_secret(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
-    await callback.message.answer("✏️ Введите секрет (32 hex-символа):", reply_markup=kb_cancel_to_menu())
+    await callback.message.answer("✏️ Enter secret (32 hex characters):", reply_markup=kb_cancel_to_menu())
     await state.set_state(CreateUser.custom_secret)
 
 @dp.message(CreateUser.custom_secret)
@@ -812,13 +941,13 @@ async def create_manual_secret(callback: types.CallbackQuery, state: FSMContext)
 async def create_custom_secret(message: types.Message, state: FSMContext):
     secret = (message.text or "").strip()
     if len(secret) != 32 or not re.match(r"^[0-9a-fA-F]{32}$", secret):
-        await message.answer("❌ Секрет должен быть ровно 32 hex-символа (0-9, a-f)", reply_markup=kb_cancel_to_menu())
+        await message.answer("❌ Secret must be exactly 32 hex characters (0-9, a-f)", reply_markup=kb_cancel_to_menu())
         return
     data = await state.get_data()
     username = data.get("username")
     if not username:
         await state.clear()
-        return await message.answer("Сессия создания устарела.", reply_markup=get_main_menu())
+        return await message.answer("Creation session expired.", reply_markup=get_main_menu())
     await perform_create(message, username, secret.lower(), state)
 
 async def perform_create(message: types.Message, username: str, secret: str, state: FSMContext):
@@ -826,23 +955,23 @@ async def perform_create(message: types.Message, username: str, secret: str, sta
     if resp.get("ok"):
         user = (resp.get("data") or {}).get("user") or {}
         link = ((user.get("links") or {}).get("tls") or [None])[0]
-        text = f"✅ Пользователь <code>{username}</code> создан!\n\n🔑 Секрет: <code>{secret}</code>\n"
+        text = f"✅ User <code>{username}</code> created!\n\n🔑 Secret: <code>{secret}</code>\n"
 
         kb = []
         if link:
-            text += f"🔗 Ссылка: <code>{link}</code>"
-            kb.append([InlineKeyboardButton(text="📋 Скопировать ссылку", copy_text=CopyTextButton(text=link))])
+            text += f"🔗 Link: <code>{link}</code>"
+            kb.append([InlineKeyboardButton(text="📋 Copy link", copy_text=CopyTextButton(text=link))])
 
-        kb.append([InlineKeyboardButton(text="↩️ В главное меню", callback_data=MainCB(action="menu").pack())])
+        kb.append([InlineKeyboardButton(text="↩️ Main menu", callback_data=MainCB(action="menu").pack())])
         await message.answer(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb))
     else:
         err = (resp.get("error") or {}).get("message", "Unknown")
         await message.answer(
-            f"❌ <b>Ошибка создания</b>\n\n<code>{err}</code>",
+            f"❌ <b>Creation error</b>\n\n<code>{err}</code>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data=MainCB(action="create").pack())],
-                [InlineKeyboardButton(text="↩️ В главное меню", callback_data=MainCB(action="menu").pack())]
+                [InlineKeyboardButton(text="🔄 Try again", callback_data=MainCB(action="create").pack())],
+                [InlineKeyboardButton(text="↩️ Main menu", callback_data=MainCB(action="menu").pack())]
             ])
         )
     await state.clear()
@@ -855,7 +984,7 @@ async def perform_create(message: types.Message, username: str, secret: str, sta
 async def cb_dc_list(callback: types.CallbackQuery, callback_data: DcCB):
     global _dc_cache, _dc_cache_time
 
-    await callback.answer("⏳ Загружаю...")
+    await callback.answer("⏳ Loading...")
 
     now = asyncio.get_running_loop().time()
     if _dc_cache and (now - _dc_cache_time) < DC_CACHE_TTL:
@@ -864,7 +993,7 @@ async def cb_dc_list(callback: types.CallbackQuery, callback_data: DcCB):
         resp = await telemt_request("GET", "/stats/dcs")
         if not resp.get("ok"):
             err = (resp.get("error") or {}).get("message", "Unknown error")
-            return await safe_edit(callback.message, f"❌ Ошибка:\n<code>{err}</code>", reply_markup=get_dc_status_keyboard())
+            return await safe_edit(callback.message, f"❌ Error:\n<code>{err}</code>", reply_markup=get_dc_status_keyboard())
 
         data = resp.get("data") or {}
         _dc_cache = data
@@ -876,13 +1005,13 @@ async def cb_dc_list(callback: types.CallbackQuery, callback_data: DcCB):
     dcs = data.get("dcs") or []
 
     if not middle:
-        text = f"🌍 <b>Статус датацентров</b>\n\nНедоступно: <code>{reason or 'feature_disabled'}</code>"
+        text = f"🌍 <b>Data center status</b>\n\nUnavailable: <code>{reason or 'feature_disabled'}</code>"
         return await safe_edit(callback.message, text, reply_markup=get_dc_status_keyboard())
 
     if not dcs:
-        text = "📭 Нет данных"
+        text = "📭 No data"
     else:
-        text = "🌍 <b>Статус датацентров</b>\n" + "─" * 30 + "\n"
+        text = "🌍 <b>Data center status</b>\n" + "─" * 30 + "\n"
         dc_names = {1: "US", 2: "EU", 3: "US", 4: "AE", 5: "SG"}
 
         for row in dcs:
@@ -905,17 +1034,17 @@ async def cb_dc_list(callback: types.CallbackQuery, callback_data: DcCB):
 @dp.callback_query(EventsCB.filter(F.action.in_(["list", "filter"])))
 @admin_only
 async def cb_events_list(callback: types.CallbackQuery, callback_data: EventsCB):
-    await callback.answer("⏳ Загружаю...")
+    await callback.answer("⏳ Loading...")
 
     resp = await telemt_request("GET", "/runtime/events/recent?limit=100")
     if not resp.get("ok"):
         err = (resp.get("error") or {}).get("message", "Unknown error")
-        return await safe_edit(callback.message, f"❌ Ошибка:\n<code>{err}</code>", reply_markup=get_main_menu())
+        return await safe_edit(callback.message, f"❌ Error:\n<code>{err}</code>", reply_markup=get_main_menu())
 
     data = resp.get("data") or {}
     if not data.get("enabled", True):
         reason = data.get("reason", "feature_disabled")
-        return await safe_edit(callback.message, f"📭 События недоступны: <code>{reason}</code>", reply_markup=get_main_menu())
+        return await safe_edit(callback.message, f"📭 Events unavailable: <code>{reason}</code>", reply_markup=get_main_menu())
 
     payload = data.get("data") or {}
     events = payload.get("events") or []
@@ -929,16 +1058,16 @@ async def cb_events_list(callback: types.CallbackQuery, callback_data: EventsCB)
         events = [e for e in events if "rotate" in (e.get("event_type", "").lower())]
 
     if not events:
-        return await safe_edit(callback.message, "📋 <b>События</b>\n\n📭 Нет событий", reply_markup=get_events_keyboard(filter_type, 0, 1))
+        return await safe_edit(callback.message, "📋 <b>Events</b>\n\n📭 No events", reply_markup=get_events_keyboard(filter_type, 0, 1))
 
-    page_size = 10
+    page_size = EVENTS_PAGE_SIZE
     total = len(events)
     total_pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(callback_data.page, total_pages - 1))
 
     page_events = events[page * page_size:(page + 1) * page_size]
 
-    text = f"📋 <b>События</b> (фильтр: {filter_type})\n\n"
+    text = f"📋 <b>Events</b> (filter: {filter_type})\n\n"
     for event in page_events:
         ts = int(event.get("ts_epoch_secs", 0) or 0)
         hhmm = datetime.fromtimestamp(ts).strftime("%H:%M")
@@ -949,7 +1078,7 @@ async def cb_events_list(callback: types.CallbackQuery, callback_data: EventsCB)
         icon = "❌" if any(x in et for x in ["error", "fail", "reject"]) else "✅" if any(x in et for x in ["connect", "accepted"]) else "🔄" if "rotate" in et else "📄"
         text += f"[{hhmm}] {icon} {context}\n"
 
-    text += f"\nСтраница {page + 1}/{total_pages}"
+    text += f"\nPage {page + 1}/{total_pages}"
     await safe_edit(callback.message, text, reply_markup=get_events_keyboard(filter_type, page, total_pages))
 
 # ================
@@ -958,7 +1087,7 @@ async def cb_events_list(callback: types.CallbackQuery, callback_data: EventsCB)
 @dp.callback_query()
 async def catch_all_callback(callback: types.CallbackQuery):
     logging.warning(f"Unhandled callback: {callback.data}")
-    await callback.answer("⚠️ Неизвестная команда", show_alert=True)
+    await callback.answer("⚠️ Unknown command", show_alert=True)
 
 # ================
 # Main
