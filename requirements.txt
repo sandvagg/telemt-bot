@@ -1,5 +1,5 @@
-aiogram>=3.0.0
-aiohttp>=3.8.0
-python-dotenv>=1.0.0
-aiohttp-socks>=0.7.0
-python-dateutil==2.8.2
+aiogram==3.34.0
+aiohttp==3.14.5
+python-dotenv==1.2.4
+aiohttp-socks==0.12.0
+python-dateutil==4.0.0
