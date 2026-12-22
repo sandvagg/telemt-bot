@@ -42,8 +42,6 @@ LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 BOT_PAGE_SIZE = max(1, int(os.getenv("BOT_PAGE_SIZE", "8")))
 EVENTS_PAGE_SIZE = max(1, int(os.getenv("EVENTS_PAGE_SIZE", "10")))
 
-FAR_FUTURE_RFC3339 = "2099-12-31T23:59:00Z"
-
 if not BOT_TOKEN:
     raise ValueError("❌ BOT_TOKEN is not set")
 
@@ -138,6 +136,19 @@ async def telemt_request(method: str, path: str, json_data: Optional[dict] = Non
         return {"ok": False, "error": {"code": "timeout", "message": "Request timeout"}}
     except aiohttp.ClientError as e:
         return {"ok": False, "error": {"code": "network_error", "message": str(e)}}
+
+async def set_user_enabled(username: str, enabled: bool) -> dict:
+    action = "enable" if enabled else "disable"
+    return await telemt_request("POST", f"/users/{username}/{action}")
+
+async def rotate_user_secret(username: str) -> dict:
+    return await telemt_request("POST", f"/users/{username}/rotate-secret")
+
+async def reset_user_quota(username: str) -> dict:
+    return await telemt_request("POST", f"/users/{username}/reset-quota")
+
+async def update_user_field(username: str, field: str, value: Union[int, str, None]) -> dict:
+    return await telemt_request("PATCH", f"/users/{username}", {field: value})
 
 # ================
 # Helpers
@@ -323,12 +334,17 @@ def parse_quota_input(text: str) -> Optional[int]:
     }
     return int(value * multipliers.get(unit, 1e9))
 
+UNLIMITED_EXPIRY_INPUTS = {"0", "∞", "never", "unlimited", "inf"}
+
+def is_unlimited_expiry_input(text: str) -> bool:
+    return text.strip().lower() in UNLIMITED_EXPIRY_INPUTS
+
 def parse_date_input(text: str) -> Optional[str]:
     text = text.strip()
     low = text.lower()
 
-    if low in ["0", "∞", "never", "unlimited", "inf"]:
-        return FAR_FUTURE_RFC3339
+    if low in UNLIMITED_EXPIRY_INPUTS:
+        return None
 
     rel_match = re.match(r"^\+(\d+)\s*([dm])$", low)
     if rel_match:
@@ -340,12 +356,48 @@ def parse_date_input(text: str) -> Optional[str]:
 
     try:
         dt = dateparser.parse(text, fuzzy=True)
-        if dt and dt > datetime.now(tzlocal()):
-            return dt.isoformat()
+        if dt:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tzlocal())
+            if dt > datetime.now(tzlocal()):
+                return dt.isoformat()
     except Exception:
         pass
 
     return None
+
+def parse_edit_value(field: str, value_text: str):
+    if field == "quota":
+        api_value = parse_quota_input(value_text)
+        if api_value is None:
+            return "data_quota_bytes", None, "❌ Invalid quota format"
+        return "data_quota_bytes", api_value, None
+
+    if field == "ips":
+        try:
+            api_value = 0 if value_text in ["0", "∞"] else int(value_text)
+        except (TypeError, ValueError):
+            return "max_unique_ips", None, "❌ Enter a number"
+        if not 0 <= api_value <= 100:
+            return "max_unique_ips", None, "❌ Value must be between 0 and 100"
+        return "max_unique_ips", api_value, None
+
+    if field == "expiry":
+        if is_unlimited_expiry_input(value_text):
+            return "expiration_rfc3339", None, None
+        api_value = parse_date_input(value_text)
+        if api_value is None:
+            return "expiration_rfc3339", None, "❌ Invalid date"
+        return "expiration_rfc3339", api_value, None
+
+    return None, None, "❌ Unknown field"
+
+def format_edit_value(field: str, value) -> str:
+    if field == "quota":
+        return format_traffic(int(value or 0)) if value else "∞"
+    if field == "ips":
+        return str(int(value or 0)) if value else "∞"
+    return format_datetime(value) if value else "∞"
 
 def format_progress_bar(current: int, total: int, length: int = 10) -> str:
     total = int(total or 0)
@@ -614,7 +666,7 @@ async def cb_user_detail(callback: types.CallbackQuery, callback_data: UserCB):
 async def cb_toggle_user(callback: types.CallbackQuery, callback_data: UserCB):
     action = "enable" if callback_data.action == "enable" else "disable"
     await callback.answer("⏳ ...")
-    resp = await telemt_request("POST", f"/users/{callback_data.username}/{action}")
+    resp = await set_user_enabled(callback_data.username, callback_data.action == "enable")
     if not resp.get("ok"):
         return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
 
@@ -646,7 +698,7 @@ async def cb_rotate_confirm(callback: types.CallbackQuery, callback_data: UserCB
 @admin_only
 async def cb_rotate_exec(callback: types.CallbackQuery, callback_data: UserCB):
     await callback.answer("⏳ Rotating...")
-    resp = await telemt_request("POST", f"/users/{callback_data.username}/rotate-secret")
+    resp = await rotate_user_secret(callback_data.username)
     if not resp.get("ok"):
         return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
 
@@ -681,7 +733,7 @@ async def cb_reset_quota_confirm(callback: types.CallbackQuery, callback_data: U
 @admin_only
 async def cb_reset_quota_exec(callback: types.CallbackQuery, callback_data: UserCB):
     await callback.answer("⏳ Resetting...")
-    resp = await telemt_request("POST", f"/users/{callback_data.username}/reset-quota")
+    resp = await reset_user_quota(callback_data.username)
     if not resp.get("ok"):
         return await safe_answer_error(callback, resp.get("error"), UserCB(action="detail", username=callback_data.username, page=callback_data.page))
 
@@ -790,28 +842,7 @@ async def process_edit_value(message: types.Message, state: FSMContext):
     username = data.get("username", "")
     field = data.get("field", "")
 
-    api_field, api_value, error = None, None, None
-
-    if field == "quota":
-        api_field = "data_quota_bytes"
-        api_value = parse_quota_input(value_text)
-        if api_value is None:
-            error = "❌ Invalid quota format"
-    elif field == "ips":
-        api_field = "max_unique_ips"
-        try:
-            api_value = 0 if value_text in ["0", "∞"] else int(value_text)
-            if not 0 <= api_value <= 100:
-                error = "❌ Value must be between 0 and 100"
-        except Exception:
-            error = "❌ Enter a number"
-    elif field == "expiry":
-        api_field = "expiration_rfc3339"
-        api_value = parse_date_input(value_text)
-        if api_value is None:
-            error = "❌ Invalid date"
-    else:
-        error = "❌ Unknown field"
+    api_field, api_value, error = parse_edit_value(field, value_text)
 
     if error:
         await message.answer(error, parse_mode="HTML", reply_markup=kb_cancel_edit(username))
@@ -824,16 +855,8 @@ async def process_edit_value(message: types.Message, state: FSMContext):
         return await message.answer("❌ User not found", reply_markup=get_main_menu())
 
     old_value = (resp.get("data") or {}).get(api_field)
-
-    if field == "quota":
-        old_str = format_traffic(int(old_value or 0)) if old_value else "∞"
-        new_str = format_traffic(int(api_value or 0)) if api_value else "∞"
-    elif field == "ips":
-        old_str = str(int(old_value or 0)) if old_value else "∞"
-        new_str = str(int(api_value or 0)) if api_value else "∞"
-    else:
-        old_str = format_datetime(old_value) if old_value else "∞"
-        new_str = format_datetime(api_value) if api_value else "∞"
+    old_str = format_edit_value(field, old_value)
+    new_str = format_edit_value(field, api_value)
 
     await state.update_data(api_field=api_field, api_value=api_value)
 
@@ -860,7 +883,7 @@ async def cb_apply_edit(callback: types.CallbackQuery, callback_data: EditUserCB
         await state.clear()
         return await callback.answer("❌ No data", show_alert=True)
 
-    resp = await telemt_request("PATCH", f"/users/{callback_data.username}", {api_field: api_value})
+    resp = await update_user_field(callback_data.username, api_field, api_value)
     await state.clear()
 
     if resp.get("ok"):

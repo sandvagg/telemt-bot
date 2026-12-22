@@ -7,7 +7,7 @@ Telegram bot for managing Telemt proxies through the Telemt Control API.
 - Server status and uptime summary
 - User management: list, details, create, delete
 - User actions: enable/disable, rotate secret, reset quota
-- Per-user settings: traffic quota, IP limit, expiry
+- Per-user settings: traffic quota, IP limit, expiry (`∞` clears the expiry)
 - Connection links: TLS and optional WEB link (`tg://webproxy`) when `TELEMT_WEB_HOST` is set
 - Data center status and recent runtime events
 
@@ -41,11 +41,13 @@ docker compose up -d --build
 ```bash
 python3 -m pip install -r requirements-dev.txt
 python3 -m py_compile telemt-bot.py
+python3 -m ruff check .
 python3 -m pytest -q
 ```
 
 ## Docker Image
 
-Images are built and pushed to `ghcr.io/sandvagg/telemt-bot` by the
-`Build & push docker image` workflow on version tags (`v*.*.*`).
-Use pinned release tags (for example `ghcr.io/sandvagg/telemt-bot:1.0.3`) instead of `latest`.
+Images for `linux/amd64` and `linux/arm64` are built and pushed to
+`ghcr.io/sandvagg/telemt-bot` by the `Build & push docker image` workflow on
+version tags (`v*.*.*`). Use pinned release tags (for example
+`ghcr.io/sandvagg/telemt-bot:1.0.3`) instead of `latest`.

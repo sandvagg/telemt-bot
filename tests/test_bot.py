@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from aiohttp import web
@@ -42,15 +43,139 @@ def test_parse_quota_input():
 
 
 def test_parse_date_input():
-    assert bot.parse_date_input("∞") == bot.FAR_FUTURE_RFC3339
-    assert bot.parse_date_input("+7d") is not None
+    assert bot.is_unlimited_expiry_input("∞")
+    assert bot.is_unlimited_expiry_input("never")
+    assert bot.parse_date_input("∞") is None
+
+    now = datetime.now()
+    relative = bot.parse_date_input("+7d")
+    assert relative is not None
+    assert datetime.fromisoformat(relative).timestamp() > now.timestamp()
+
+    finite_input = (now + timedelta(days=30)).strftime("%Y-%m-%d %H:%M")
+    finite = bot.parse_date_input(finite_input)
+    assert finite is not None
+    assert datetime.fromisoformat(finite).timestamp() > now.timestamp()
+
     assert bot.parse_date_input("not a date") is None
 
 
 def test_format_progress_bar_and_datetime():
     assert "50%" in bot.format_progress_bar(50, 100)
     assert bot.format_progress_bar(50, 0) == "∞"
-    assert bot.format_datetime(bot.FAR_FUTURE_RFC3339) == "∞"
+    assert bot.format_datetime("2099-12-31T23:59:00Z") == "∞"
+
+
+def test_expiry_unlimited_payload_and_preview(monkeypatch):
+    api_field, api_value, error = bot.parse_edit_value("expiry", "∞")
+    assert (api_field, api_value, error) == ("expiration_rfc3339", None, None)
+    assert bot.format_edit_value("expiry", api_value) == "∞"
+    assert bot.format_edit_value("expiry", "2035-01-01T12:00:00+03:00") != "∞"
+
+    finite_field, finite_value, finite_error = bot.parse_edit_value("expiry", "+7d")
+    assert finite_field == "expiration_rfc3339"
+    assert finite_value is not None
+    assert finite_error is None
+
+    invalid_field, invalid_value, invalid_error = bot.parse_edit_value("expiry", "not a date")
+    assert invalid_field == "expiration_rfc3339"
+    assert invalid_value is None
+    assert invalid_error is not None
+
+    called = {}
+
+    async def fake_request(method, path, json_data=None):
+        called["method"] = method
+        called["path"] = path
+        called["json_data"] = json_data
+        return {"ok": True, "data": {}}
+
+    monkeypatch.setattr(bot, "telemt_request", fake_request)
+    result = asyncio.run(bot.update_user_field("alice", api_field, api_value))
+    assert result["ok"] is True
+    assert called == {
+        "method": "PATCH",
+        "path": "/users/alice",
+        "json_data": {"expiration_rfc3339": None},
+    }
+
+
+def test_set_user_enabled_helper(monkeypatch):
+    calls = []
+    responses = iter([
+        {"ok": True, "data": {"enabled": True}},
+        {"ok": False, "error": {"code": "api_error", "message": "denied"}},
+    ])
+
+    async def fake_request(method, path, json_data=None):
+        calls.append((method, path, json_data))
+        return next(responses)
+
+    monkeypatch.setattr(bot, "telemt_request", fake_request)
+
+    async def scenario():
+        success = await bot.set_user_enabled("alice", True)
+        error = await bot.set_user_enabled("alice", False)
+        assert success["ok"] is True
+        assert error["ok"] is False
+
+    asyncio.run(scenario())
+    assert calls == [
+        ("POST", "/users/alice/enable", None),
+        ("POST", "/users/alice/disable", None),
+    ]
+
+
+def test_rotate_user_secret_helper(monkeypatch):
+    calls = []
+    responses = iter([
+        {"ok": True, "data": {"secret": "abc", "user": {}}},
+        {"ok": False, "error": {"code": "api_error", "message": "denied"}},
+    ])
+
+    async def fake_request(method, path, json_data=None):
+        calls.append((method, path, json_data))
+        return next(responses)
+
+    monkeypatch.setattr(bot, "telemt_request", fake_request)
+
+    async def scenario():
+        success = await bot.rotate_user_secret("alice")
+        error = await bot.rotate_user_secret("alice")
+        assert success["ok"] is True
+        assert error["ok"] is False
+
+    asyncio.run(scenario())
+    assert calls == [
+        ("POST", "/users/alice/rotate-secret", None),
+        ("POST", "/users/alice/rotate-secret", None),
+    ]
+
+
+def test_reset_user_quota_helper(monkeypatch):
+    calls = []
+    responses = iter([
+        {"ok": True, "data": {}},
+        {"ok": False, "error": {"code": "api_error", "message": "denied"}},
+    ])
+
+    async def fake_request(method, path, json_data=None):
+        calls.append((method, path, json_data))
+        return next(responses)
+
+    monkeypatch.setattr(bot, "telemt_request", fake_request)
+
+    async def scenario():
+        success = await bot.reset_user_quota("alice")
+        error = await bot.reset_user_quota("alice")
+        assert success["ok"] is True
+        assert error["ok"] is False
+
+    asyncio.run(scenario())
+    assert calls == [
+        ("POST", "/users/alice/reset-quota", None),
+        ("POST", "/users/alice/reset-quota", None),
+    ]
 
 
 def test_extract_secret_and_web_link():

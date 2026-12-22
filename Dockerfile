@@ -19,4 +19,5 @@ RUN mkdir -p /app/logs && chown -R botuser:botuser /app
 USER botuser
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
+STOPSIGNAL SIGTERM
 CMD ["/bin/sh", "-c", "python3 -u telemt-bot.py"]
