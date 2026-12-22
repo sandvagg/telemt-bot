@@ -23,7 +23,7 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Syntax check
-        run: python -m py_compile telemt-bot.py
+        run: python -m py_compile telemt-bot.py telemt_bot/*.py telemt_bot/handlers/*.py
 
       - name: Lint
         run: ruff check .

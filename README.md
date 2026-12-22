@@ -40,10 +40,16 @@ docker compose up -d --build
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-python3 -m py_compile telemt-bot.py
+python3 -m py_compile telemt-bot.py telemt_bot/*.py telemt_bot/handlers/*.py
 python3 -m ruff check .
 python3 -m pytest -q
 ```
+
+## Layout
+
+- `telemt-bot.py` — entrypoint
+- `telemt_bot/` — bot package: configuration, API client, formatting, links, keyboards, views, and handlers
+- `tests/` — pytest suite
 
 ## Docker Image
 

@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt && \
     find /usr/local/lib/python3.12 -type d -name "__pycache__" -exec rm -r {} + 2>/dev/null
 
 COPY telemt-bot.py .
+COPY telemt_bot ./telemt_bot
 RUN mkdir -p /app/logs && chown -R botuser:botuser /app
 
 USER botuser
